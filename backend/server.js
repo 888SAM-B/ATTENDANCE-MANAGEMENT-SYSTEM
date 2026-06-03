@@ -7,7 +7,7 @@ require('dotenv').config();
 app.use(express.json());
 app.use(cors());
 
-const centralDbUri = process.env.MONGODB_LOCAL_URL;
+const centralDbUri = process.env.MONGODB_URL;
 
 mongoose.connect(centralDbUri, { useNewUrlParser: true, useUnifiedTopology: true })
     .then(() => console.log('Connected to institutions database'))
@@ -22,17 +22,99 @@ const InstitutionSchema = new mongoose.Schema({
 });
 const Institution = mongoose.model('Institution', InstitutionSchema);
 
+// Define Schemas for Tenant Databases
+const TeacherSchema = new mongoose.Schema({
+    name: String,
+    staffId: String,
+    password: String,
+    subject: String
+});
+
+const StudentSchema = new mongoose.Schema({
+    name: String,
+    class: String,
+    rollNumber: String,
+    present: { type: [String], default: [] },
+    halfDay: { type: [String], default: [] },
+    absent: { type: [String], default: [] }
+});
+
+const ClassSchema = new mongoose.Schema({
+    className: String,
+    Students: [{ rollNumber: String, name: String }]
+});
+
+const AttendanceSchema = new mongoose.Schema({
+    className: String,
+    date: { type: Date, default: Date.now },
+    records: [
+        {
+            studentId: mongoose.Schema.Types.ObjectId,
+            name: String,
+            rollNumber: String,
+            attendance: [Boolean]
+        }
+    ],
+    present: [{ type: String }],
+    halfDay: [{ type: String }],
+    absent: [{ type: String }],
+    staffId: String,
+    timeModified: String,
+    finalized: { type: Boolean, default: false }
+});
+
 const connectionCache = {};
+
+const getTenantUri = (baseUri, dbName) => {
+    try {
+        const parsed = new URL(baseUri);
+        parsed.pathname = `/${dbName}`;
+        return parsed.toString();
+    } catch (e) {
+        if (baseUri.includes('/institutions')) {
+            return baseUri.replace('/institutions', `/${dbName}`);
+        }
+        if (baseUri.includes('/institution')) {
+            return baseUri.replace('/institution', `/${dbName}`);
+        }
+        const qIndex = baseUri.indexOf('?');
+        if (qIndex !== -1) {
+            const base = baseUri.substring(0, qIndex);
+            const query = baseUri.substring(qIndex);
+            const lastSlash = base.lastIndexOf('/');
+            if (lastSlash !== -1 && lastSlash > 8) {
+                return base.substring(0, lastSlash) + `/${dbName}` + query;
+            }
+            return `${base}/${dbName}${query}`;
+        }
+        const lastSlash = baseUri.lastIndexOf('/');
+        if (lastSlash !== -1 && lastSlash > 8) {
+            return baseUri.substring(0, lastSlash) + `/${dbName}`;
+        }
+        return `${baseUri}/${dbName}`;
+    }
+};
+
 const getDbConnection = async (dbName) => {
     if (connectionCache[dbName]) return connectionCache[dbName];
-    const dbUri = process.env.MONGODB_LOCAL_URL;
-    const conn = await mongoose.createConnection(dbUri, {
+    const dbUri = process.env.MONGODB_URL;
+    const tenantUri = getTenantUri(dbUri, dbName);
+    const conn = await mongoose.createConnection(tenantUri, {
         useNewUrlParser: true,
         useUnifiedTopology: true
     });
     connectionCache[dbName] = conn;
     return conn;
 };
+
+const getModels = (conn) => {
+    const Student = conn.models.Student || conn.model('Student', StudentSchema);
+    const Teacher = conn.models.Teacher || conn.model('Teacher', TeacherSchema);
+    const Class = conn.models.Class || conn.model('Class', ClassSchema);
+    const Attendance = conn.models.Attendance || conn.model('Attendance', AttendanceSchema);
+    return { Student, Teacher, Class, Attendance };
+};
+
 app.get('/', (req, res) => {
     res.send('Hello from Express server!');
 });
@@ -49,12 +131,7 @@ app.post('/createdb', async (req, res) => {
         if (dbExists) return res.status(400).json({ error: 'Institution name already exists' });
 
         const conn = await getDbConnection(dbName.replace(/\s+/g, '').toLowerCase());
-
-        const TeacherSchema = new mongoose.Schema({ name: String, staffId: String, password: String, subject: String });
-        const StudentSchema = new mongoose.Schema({ name: String, class: String, rollNumber: String, present: { type: [String], default: [] }, halfDay: { type: [String], default: [] }, absent: { type: [String], default: [] } });
-
-        const Teacher = conn.model('Teacher', TeacherSchema);
-        const Student = conn.model('Student', StudentSchema);
+        const { Teacher, Student } = getModels(conn);
 
         await new Teacher({ name: 'John Doe', staffId: 'T001', password: 'pass', subject: 'Math' }).save();
         await new Student({ name: 'Jane Smith', class: '10A', rollNumber: 'S001' }).save();
@@ -70,7 +147,7 @@ app.post('/staffLogin', async (req, res) => {
     const { institution, username, password } = req.body;
     if (!institution || !username || !password) return res.status(400).json({ error: 'All fields are required' });
     const conn = await getDbConnection(institution);
-    const Teacher = conn.models.Teacher || conn.model('Teacher', new mongoose.Schema({ name: String, staffId: String, password: String, subject: String }));
+    const { Teacher } = getModels(conn);
     const teacher = await Teacher.findOne({ staffId: username, password });
     if (!teacher) return res.status(401).json({ error: 'Invalid credentials' });
     const institutionData = await Institution.findOne({ dbName: institution });
@@ -90,7 +167,7 @@ app.post('/studentLogin', async (req, res) => {
     const { institution, rollNumber } = req.body;
     if (!institution || !rollNumber) return res.status(400).json({ error: 'All fields are required' });
     const conn = await getDbConnection(institution);
-    const Student = conn.models.Student || conn.model('Student', new mongoose.Schema({ name: String, class: String, rollNumber: String }));
+    const { Student } = getModels(conn);
     const student = await Student.findOne({ rollNumber });
     if (!student) return res.status(404).json({ error: 'Student not found' });
 
@@ -124,30 +201,6 @@ const dbMiddleware = async (req, res, next) => {
 };
 
 app.use(dbMiddleware);
-
-const getModels = (conn) => {
-    const Student = conn.models.Student || conn.model('Student', new mongoose.Schema({ name: String, class: String, rollNumber: String, present: { type: [String], default: [] }, halfDay: { type: [String], default: [] }, absent: { type: [String], default: [] } }));
-    const Teacher = conn.models.Teacher || conn.model('Teacher', new mongoose.Schema({ name: String, staffId: String, password: String, subject: String }));
-    const Class = conn.models.Class || conn.model('Class', new mongoose.Schema({ className: String, Students: [{ rollNumber: String, name: String }] }));
-    const Attendance = conn.models.Attendance || conn.model('Attendance', new mongoose.Schema({
-        className: String,
-        date: { type: Date, default: Date.now },
-        records: [
-            {
-                studentId: mongoose.Schema.Types.ObjectId,
-                name: String,
-                rollNumber: String,
-                attendance: [Boolean]
-            }
-        ],
-        present: [{ type: String }],
-        halfDay: [{ type: String }],
-        absent: [{ type: String }],
-        staffId: String,
-        timeModified: String,
-    }));
-    return { Student, Teacher, Class, Attendance };
-};
 
 app.get('/currentDb', async (req, res) => {
     try {
@@ -210,6 +263,13 @@ app.post('/deleteStaff', async (req, res) => {
     const { Teacher } = getModels(req.db);
     const result = await Teacher.deleteOne({ staffId });
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Staff not found' });
+    
+    // Also remove from central Institution record
+    await mongoose.model('Institution').updateOne(
+        { dbName: req.dbName },
+        { $pull: { Teachers: { staffId } } }
+    );
+
     res.json({ message: 'Staff deleted' });
 });
 
@@ -426,7 +486,11 @@ app.post('/finishAttendance', async (req, res) => {
                 halfDay.push(student.rollNumber);
                 studentDoc.halfDay.push(date);
             }
-            studentDoc.save().catch(err => console.error(`Failed to update student ${student.rollNumber}:`, err));
+            try {
+                await studentDoc.save();
+            } catch (err) {
+                console.error(`Failed to update student ${student.rollNumber}:`, err);
+            }
         }
 
         // 📝 Update the record
